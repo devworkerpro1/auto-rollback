@@ -1,0 +1,58 @@
+name: Deploy
+on:
+  push:
+    branches: [main]
+    paths: ['app/**']
+permissions:
+  contents: write
+  issues: write
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Publish to live
+        run: |
+          git config user.name "deploy-bot"
+          git config user.email "bot@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin live > /dev/null; then
+            git fetch origin live:live
+            git switch live
+          else
+            git switch --orphan live
+          fi
+          git checkout "$GITHUB_SHA" -- app
+          git commit --allow-empty -m "Deploy ${GITHUB_SHA::7}"
+          git push origin live
+      - name: Health check
+        id: health
+        run: |
+          node - <<'JS'
+          const fs = require('fs');
+          const c = JSON.parse(fs.readFileSync('app/config.json', 'utf8'));
+          const ok = c.healthy === true && /^\d+\.\d+\.\d+$/.test(c.version);
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, 'Health ' + (ok ? 'passed' : 'FAILED') + ' for version ' + c.version + '\n');
+          process.exit(ok ? 0 : 1);
+          JS
+      - name: Roll back
+        if: failure() && steps.health.outcome == 'failure'
+        run: |
+          git revert --no-edit HEAD
+          git push origin live
+          echo "Rolled back deploy ${GITHUB_SHA::7}" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/github-script@v7
+        if: failure() && steps.health.outcome == 'failure'
+        with:
+          script: |
+            const sha = context.sha.slice(0, 7);
+            const run = context.serverUrl + '/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId;
+            await github.rest.issues.create({
+              ...context.repo,
+              title: 'Rollback: deploy ' + sha + ' failed health check',
+              body: 'Live was reverted to the previous version.\n\nRun: ' + run
+            });
